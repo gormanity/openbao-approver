@@ -54,7 +54,7 @@ private final class SettingsWindow: NSWindow {
     override func cancelOperation(_ sender: Any?) { performClose(sender) }
 }
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSViewToolTipOwner {
     var settingsWindow: NSWindow?
     var status: NSStatusItem!
     var window: NSWindow!
@@ -66,6 +66,7 @@ private final class SettingsWindow: NSWindow {
     var activateApplication: () -> Void = { NSApp.activate(ignoringOtherApps: true) }
     var store: Store!
     var queuedURLs: [URL] = []
+    private var statusToolTipTag: NSView.ToolTipTag?
     var pendingCountSubscription: AnyCancellable?
     func applicationDidFinishLaunching(_ notification: Notification) {
         let event = NSAppleEventManager.shared().currentAppleEvent
@@ -98,6 +99,12 @@ private final class SettingsWindow: NSWindow {
         status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         status.button?.imagePosition = .imageLeading
         status.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        if let button = status.button {
+            NotificationCenter.default.addObserver(self, selector: #selector(refreshStatusToolTip),
+                name: NSView.frameDidChangeNotification, object: button)
+            button.postsFrameChangedNotifications = true
+            refreshStatusToolTip()
+        }
         pendingCountSubscription = store.$requests
             .map { $0.filter { !$0.terminal }.count }
             .removeDuplicates()
@@ -111,7 +118,6 @@ private final class SettingsWindow: NSWindow {
         window.contentViewController = hosting
         window.toolbarStyle = .unified
         window.setContentSize(NSSize(width: 820, height: 640))
-        updatePendingIndicator(store.pendingCount)
         window.center()
         popover = NSPopover()
         popover.behavior = .transient
@@ -223,9 +229,19 @@ private final class SettingsWindow: NSWindow {
         button.title = count == 0 ? "" : " \(count)"
         let description = count == 0 ? "OpenBao Approver — no requests waiting" :
             "OpenBao Approver — \(count) \(count == 1 ? "request" : "requests") waiting"
-        button.toolTip = description
         button.setAccessibilityLabel(description)
         button.setAccessibilityValue(String(count))
+    }
+    @objc private func refreshStatusToolTip() {
+        guard let button = status.button else { return }
+        if let statusToolTipTag { button.removeToolTip(statusToolTipTag) }
+        statusToolTipTag = button.addToolTip(button.bounds, owner: self, userData: nil)
+    }
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
+              userData: UnsafeMutableRawPointer?) -> String {
+        // AppKit can ask after a missed mouse exit, with the pointer far outside the button.
+        guard view.bounds.contains(point) else { return "" }
+        return view.accessibilityLabel() ?? ""
     }
     func showBubble() {
         guard launchComplete, !preparingBubble, let button = status.button else { return }

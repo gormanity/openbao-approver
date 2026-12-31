@@ -120,6 +120,13 @@ private final class RecordingPopover: NSPopover {
         delegate.settingsWindow = panel
         let outputFolder = URL(fileURLWithPath: CommandLine.arguments[1])
         delegate.store.seed()
+        let button = delegate.status.button!
+        func tooltip(at point: NSPoint) -> String {
+            delegate.view(button, stringForToolTip: 0, point: point, userData: nil)
+        }
+        precondition(tooltip(at: NSPoint(x: button.bounds.midX, y: button.bounds.midY)) == "OpenBao Approver — 3 requests waiting")
+        precondition(tooltip(at: NSPoint(x: 8, y: 350)).isEmpty)
+        precondition(delegate.status.button?.title == " 3")
         precondition(delegate.status.button?.accessibilityValue() as? String == "3")
         precondition(delegate.status.button?.accessibilityLabel() == "OpenBao Approver — 3 requests waiting")
         precondition(!EnrollmentView.alertsEnabled(.denied, muted: false))
@@ -170,6 +177,9 @@ private final class RecordingPopover: NSPopover {
         precondition(delegate.settingsWindow == nil, "Settings content must be released on close")
         delegate.store.requests = []
         delegate.store.selected = nil
+        precondition(tooltip(at: NSPoint(x: button.bounds.midX, y: button.bounds.midY)) == "OpenBao Approver — no requests waiting")
+        precondition(tooltip(at: NSPoint(x: -150, y: 350)).isEmpty)
+        precondition(delegate.status.button?.title == "")
         precondition(delegate.status.button?.accessibilityLabel() == "OpenBao Approver — no requests waiting")
         trace("Independent settings, accessible request count, toolbar and four appearances verified")
 
@@ -204,6 +214,8 @@ private final class RecordingPopover: NSPopover {
         delegate.store.openSettings?()
         precondition(delegate.settingsWindow === window && window.presentationCount == 3 && activations == 3)
         trace("Popup Settings route verified")
+        delegate.status.button?.performClick(nil)
+        precondition(popover.presentationCount == 1, "Menu bar click must still open the popover")
         guard let edit = application.mainMenu?.items.first(where: { $0.title == "Edit" })?.submenu else { fatalError("Edit menu missing") }
         precondition(edit.items.contains { $0.action == #selector(NSText.paste(_:)) && $0.keyEquivalent == "v" && $0.target == nil })
         let result: [String: Any] = ["launch_has_no_window_or_popover": true,
