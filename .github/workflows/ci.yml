@@ -3,6 +3,14 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
+      - run: PATH="$(go env GOPATH)/bin:$PATH" python3 -B scripts/check-public.py HEAD
   test:
     runs-on: macos-15
     timeout-minutes: 25
