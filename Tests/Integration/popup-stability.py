@@ -25,6 +25,16 @@ def main():
                 continue
             target = folder / source.name
             target.write_text(source.read_text().replace('import ApproverCore\n', ''))
+            if source.name == 'Store.swift':
+                # Hold a synthetic inspection open without accessing Keychain or a server.
+                with target.open('a') as fixture:
+                    fixture.write("""
+extension Store {
+    func simulateInspection(_ id: String, active: Bool) {
+        if active { inspecting.insert(id) } else { inspecting.remove(id) }
+    }
+}
+""")
             app_sources.append(target)
         executable = folder / 'popup-stability'
         arguments = ['/usr/bin/swiftc', '-swift-version', '5', '-parse-as-library',

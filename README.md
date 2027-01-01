@@ -24,6 +24,8 @@ Look for the shield in the menu bar. The demo uses synthetic data and needs no s
 2. Choose **Start approval…** to authenticate and retrieve the server's record. Check the path, requester and operation. The client supplies its own reason, field and command description.
 3. **Approve…** requests fresh Keychain access. The app checks the server record again before submitting authorization. **Deny** signals a cooperating local requester to stop. The server request can remain pending until expiry.
 
+The default requires authentication for review and again for approval. In Settings → Authentication, turn off **Require authentication to review requests** to use an optional [metadata reader](docs/integration.md#optional-automatic-review). Without a reader, authenticate manually and confirm the verified details in the same popup. Every approval still requires a human decision. The shield count and picker show requests ready for review. New arrivals wait for an active decision to finish.
+
 Use ⌘1 to open Requests, ⌘F to search and ⌘, for Settings. Saved history defaults to Forever. You can shorten retention or clear completed records.
 
 ## Connect a server

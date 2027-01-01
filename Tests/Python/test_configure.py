@@ -14,7 +14,7 @@ class EndpointTests(unittest.TestCase):
             config = Path(folder) / 'example.json'
             for update in [{}, {'port': True}, {'port': 0}, {'address': 'name.example'},
                            {'hostname': 'https://example.org'}, {'username': '../admin'},
-                           {'token': 'sensitive-sentinel'}]:
+                           {'readerUsername': 'approver'}, {'readerUsername': '../admin'}, {'token': 'sensitive-sentinel'}]:
                 config.write_text(json.dumps(dict(example, **update)))
                 result = subprocess.run(['/usr/bin/python3', '-I', ROOT / 'scripts/configure.py', config],
                                         capture_output=True, text=True)

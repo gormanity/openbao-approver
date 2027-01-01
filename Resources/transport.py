@@ -75,13 +75,18 @@ class Client:
 
 def transact(payload, client, config, clock=time.time):
     allowed = {'namespace', 'action', 'accessor', 'password', 'expected', 'deadline'}
-    if set(payload) - allowed or payload.get('action') not in ('review', 'approve'): raise Failure('invalid')
+    if set(payload) - allowed or payload.get('action') not in ('inspect', 'review', 'approve'): raise Failure('invalid')
     key = accessor(payload.get('accessor'))
     password = payload.get('password')
     if not isinstance(password, str) or not 1 <= len(password) <= 4096: raise Failure('invalid')
     deadline = payload.get('deadline')
     if not isinstance(deadline, (float, int)) or not clock() < deadline <= clock() + 301: raise Failure('expired')
     username = config['username']
+    if payload['action'] == 'inspect':
+        reader = config.get('readerUsername', 'metadata-reader')
+        if not isinstance(reader, str) or reader.lower() == username.lower(): raise Failure('configuration')
+        username = reader
+    if payload['action'] == 'inspect' and payload.get('expected') is not None: raise Failure('invalid')
     if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', username): raise Failure('configuration')
     namespace = payload.get('namespace')
     if namespace is not None and (not isinstance(namespace, str) or

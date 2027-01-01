@@ -39,11 +39,6 @@ extension ApprovalRequest {
     }
 }
 
-private struct BubbleContentSize: PreferenceKey {
-    static let defaultValue = CGSize.zero
-    static func reduce(value: inout CGSize, nextValue: () -> CGSize) { value = nextValue() }
-}
-
 /// Top-pinned content with one explicit sizing owner. Prepare before showing;
 /// expansion updates the hosted content and popover size in the same turn.
 @MainActor final class BubbleContentController: NSViewController {
@@ -53,7 +48,7 @@ private struct BubbleContentSize: PreferenceKey {
     private(set) var detailsExpanded = false
     private(set) var displayedRequestID: String?
     private let hosting = NSHostingView(rootView: AnyView(EmptyView()))
-    private var layoutGeneration = UUID()
+    private var frameSubscription: AnyCancellable?
     private var selectionSubscription: AnyCancellable?
 
     init(store: Store) {
@@ -70,6 +65,17 @@ private struct BubbleContentSize: PreferenceKey {
         hosting.sizingOptions = [.intrinsicContentSize]
         hosting.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(hosting)
+        // Queue changes can resize the hosted view without changing selection.
+        // Measure after AppKit finishes layout, using the current view rather
+        // than a captured size from a previous request or disclosure state.
+        hosting.postsFrameChangedNotifications = true
+        frameSubscription = NotificationCenter.default.publisher(for: NSView.frameDidChangeNotification, object: hosting)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.applySize(self.hosting.fittingSize)
+                }
+            }
         NSLayoutConstraint.activate([
             hosting.topAnchor.constraint(equalTo: view.topAnchor),
             hosting.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -93,14 +99,8 @@ private struct BubbleContentSize: PreferenceKey {
         prepareForPresentation()
     }
     private func renderContent() {
-        let generation = UUID()
-        layoutGeneration = generation
         hosting.rootView = AnyView(ApprovalBubble(store: store, detailsExpanded: detailsExpanded,
-            onExpansionChange: { [weak self] in self?.setExpanded($0) },
-            onSizeChange: { [weak self] size in
-                guard let self, self.layoutGeneration == generation else { return }
-                self.applySize(size)
-            }))
+            onExpansionChange: { [weak self] in self?.setExpanded($0) }))
         view.layoutSubtreeIfNeeded()
         hosting.layoutSubtreeIfNeeded()
         applySize(hosting.fittingSize)
@@ -125,10 +125,8 @@ struct ApprovalBubble: View {
     @ObservedObject var store: Store
     var detailsExpanded = false
     var onExpansionChange: ((Bool) -> Void)?
-    var onSizeChange: ((CGSize) -> Void)?
     private var request: ApprovalRequest? { store.requests.first { $0.id == store.selected } }
 
-    private var waitingRequests: [ApprovalRequest] { store.requests.filter { !$0.terminal } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -136,7 +134,7 @@ struct ApprovalBubble: View {
                 Image(systemName: "lock.shield.fill").foregroundStyle(Color.verification).accessibilityHidden(true)
                 Text("OpenBao Approver").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
-                if let request, !request.terminal {
+                if let request, !request.terminal, store.confirmation == nil {
                     HStack(spacing: 4) {
                         Text("Local")
                         Text(request.deadline, style: .timer).monospacedDigit()
@@ -157,12 +155,17 @@ struct ApprovalBubble: View {
                 .accessibilityLabel("Settings").accessibilityIdentifier("popup.settings")
                 .help("Settings…")
             }
-            if let request {
+            if let prompt = store.confirmation, prompt.requestID == request?.id {
+                verifiedConfirmation(prompt)
+            } else if let request {
                 CredentialReferenceView(request: request, compact: true)
                 if let context = request.context {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Reason from requester").font(.caption).foregroundStyle(.secondary)
                         Text(context.reason).font(.callout).lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Command from requester").font(.caption).foregroundStyle(.secondary).padding(.top, 3)
+                        Text(context.command).font(.callout.monospaced()).lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -170,29 +173,47 @@ struct ApprovalBubble: View {
                     Label(request.status.rawValue, systemImage: request.status.symbol).font(.caption.bold())
                 }
                 importantMessage
+                if store.canReviewLocally(request) {
+                    Text("Authenticate once, then confirm the verified requester and path.")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
                 HStack(spacing: 8) {
-                    if request.metadata == nil || request.status == .changed || request.status == .offline {
-                        Button(request.verificationButtonTitle) { Task { await store.act(request.id, approve: false) } }
+                    if store.inspecting.contains(request.id) {
+                        ProgressView("Verifying with OpenBao…").controlSize(.small)
+                    } else if request.status != .pending && !store.canReviewLocally(request) {
+                        Button(request.verificationButtonTitle) {
+                            Task { await store.reviewFromPopup(request.id) }
+                        }
                             .buttonStyle(.borderedProminent)
                             .accessibilityHint("Verifies the request with OpenBao. Approval requires another action.")
                             .disabled(store.busy || request.terminal)
                     } else {
-                        Button("Approve…") { Task { await store.act(request.id, approve: true) } }
+                        Button(store.canReviewLocally(request) ? "Authenticate…" : "Approve…") { Task { await store.act(request.id, approve: true) } }
                             .buttonStyle(.borderedProminent)
-                            .disabled(store.busy || request.status != .pending)
+                            .disabled(store.busy || request.terminal)
                     }
                     Button("Deny") { store.deny(request.id) }.accessibilityHint("Stops the local requester.").disabled(store.busy || request.terminal)
                     Spacer(minLength: 0)
                 }
-                DisclosureGroup("More details", isExpanded: Binding(
-                    get: { detailsExpanded }, set: { onExpansionChange?($0) })) {
+                Button {
+                    onExpansionChange?(!detailsExpanded)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: detailsExpanded ? "chevron.down" : "chevron.right")
+                            .frame(width: 10)
+                        Text("More details")
+                    }.font(.caption).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(detailsExpanded ? "Expanded" : "Collapsed")
+                if detailsExpanded {
                     VStack(alignment: .leading, spacing: 8) {
                         ScrollView {
                             expandedDetails(request).padding(.top, 8).padding(.trailing, 8)
                         }.frame(height: 250)
                         Button("Open full window") { store.openDetails?() }
                     }
-                }.font(.caption)
+                }
             } else {
                 Text("No requests waiting").font(.title3)
                 if store.hasHistory {
@@ -206,25 +227,46 @@ struct ApprovalBubble: View {
                 Text(warning).font(.caption).foregroundStyle(.primary).fontWeight(.semibold)
             }
             if request == nil { importantMessage }
-            if let request, !request.terminal && waitingRequests.count > 1 {
+            if let request, !request.terminal && store.waitingRequests.count > 1 {
                 Divider()
-                Picker("Waiting requests", selection: $store.selected) {
-                    ForEach(waitingRequests) { item in
-                        Text("\(item.metadata?.entityName ?? "Unverified agent") · \(item.status.rawValue)")
+                Picker("Waiting requests", selection: Binding(
+                    get: { store.selected },
+                    set: { store.selected = $0; store.popupOpened() }
+                )) {
+                    ForEach(store.waitingRequests) { item in
+                        Text("\(store.position(item.id) ?? item.status.rawValue) · \(item.metadata?.entityName ?? "Unverified agent")")
                             .tag(Optional(item.id))
                     }
-                }.labelsHidden().accessibilityLabel("Waiting requests")
+                }.labelsHidden().accessibilityLabel("Waiting requests").disabled(store.busy)
+            } else if let request, !request.terminal, let position = store.position(request.id) {
+                Text(position).font(.caption).foregroundStyle(.secondary)
             }
-            if store.busy { ProgressView().controlSize(.small) }
+            if store.busy && store.confirmation == nil { ProgressView().controlSize(.small) }
         }.padding(16).frame(width: 360).fixedSize(horizontal: false, vertical: true)
-            .background(GeometryReader { geometry in
-                Color.clear.preference(key: BubbleContentSize.self, value: geometry.size)
-            })
-            .onPreferenceChange(BubbleContentSize.self) { onSizeChange?($0) }
             .transaction { transaction in
                 transaction.animation = nil
                 transaction.disablesAnimations = true
             }
+    }
+
+    private func verifiedConfirmation(_ prompt: Store.Confirmation) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Verified by OpenBao", systemImage: "checkmark.shield.fill")
+                .foregroundStyle(Color.verification).font(.headline)
+            Text(prompt.metadata.path).font(.system(.callout, design: .monospaced).weight(.semibold))
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            detailField("Requester", prompt.metadata.entityName)
+            detailField("Entity ID", prompt.metadata.entityID)
+            detailField("Operation", prompt.metadata.operation)
+            HStack {
+                Button("Approve") { store.finishConfirmation(prompt.id, approve: true) }
+                    .buttonStyle(.borderedProminent)
+                Button("Cancel") { store.finishConfirmation(prompt.id, approve: false) }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Text("Confirm in \(prompt.cutoff, style: .timer)").monospacedDigit().foregroundStyle(.secondary)
+            }
+        }.font(.callout).fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder private var importantMessage: some View {
@@ -236,6 +278,9 @@ struct ApprovalBubble: View {
 
     private func expandedDetails(_ request: ApprovalRequest) -> some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let context = request.context {
+                detailField("Command · supplied by requester", context.command)
+            }
             if let path = request.credentialPathForDisplay {
                 detailField(request.metadata == nil ? "Credential path · unverified" : "Credential path · server verified", path)
             }
@@ -247,14 +292,13 @@ struct ApprovalBubble: View {
                 detailField("Entity ID", metadata.entityID)
                 detailField("Operation · server verified", metadata.operation)
             } else {
-                Text("Start approval to verify the requester, path and operation with OpenBao. You’ll confirm access separately.")
+                Text("OpenBao verifies the requester, path and operation before you confirm access.")
             }
             if let context = request.context {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Full reason · supplied by requester").fontWeight(.medium)
                     Text(context.reason).font(.callout).foregroundStyle(.primary).textSelection(.enabled)
                 }
-                detailField("Command · supplied by requester", context.command)
                 detailField("Working directory · supplied by requester", context.directory)
                 Text("OpenBao approves the credential path; it does not enforce the requested field, command or working directory.")
             }
@@ -286,7 +330,7 @@ struct CredentialReferenceView: View {
         VStack(alignment: .leading, spacing: 6) {
             if !compact { Text("Credential").font(.headline) }
             if let path = request.credentialPathForDisplay {
-                Text(compact && path.hasPrefix("kv/data/") ? String(path.dropFirst(8)) : path)
+                Text(path)
                     .font(.system(size: compact ? 15 : 13, weight: compact ? .semibold : .regular, design: .monospaced))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -298,10 +342,10 @@ struct CredentialReferenceView: View {
                     Label(request.metadata == nil ? "Path unverified" : "Path verified", systemImage: request.metadata == nil ? "questionmark.circle" : "checkmark.shield")
                         .foregroundStyle(request.metadata == nil ? Color.primary : .verification)
                         .fixedSize(horizontal: true, vertical: false)
-                        .help(request.metadata == nil ? "Start approval to verify this path with OpenBao." : "Path and requesting identity verified with OpenBao.")
+                        .help(request.metadata == nil ? "OpenBao verifies this path before confirmation." : "Path and requesting identity verified with OpenBao.")
                 }.font(.caption)
             } else {
-                Text("Start approval to see which credential was requested.")
+                Text("Waiting for OpenBao to verify the credential path.")
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

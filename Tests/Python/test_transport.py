@@ -20,6 +20,15 @@ class MockAPI:
 def payload(action='review'):
     return {'action': action, 'accessor': KEY, 'password': 'PRIVATE_PASSWORD_SENTINEL', 'deadline': 1200, **({'expected': t.metadata(SERVER)} if action == 'approve' else {})}
 class TransportTests(unittest.TestCase):
+    def testInspectionUsesSeparateIdentity(self):
+        client = MockAPI()
+        t.transact(payload('inspect'), client, dict(CONFIG, readerUsername='inspector'), clock=lambda: 1000)
+        self.assertEqual([x[0] for x in client.calls], ['auth/userpass/login/inspector',
+                         'sys/control-group/request', 'auth/token/revoke-self'])
+        with self.assertRaises(t.Failure):
+            t.transact(payload('inspect'), client, dict(CONFIG, readerUsername='APPROVER'), clock=lambda: 1000)
+        self.assertEqual(len(client.calls), 3)
+
     def testMetadataRedaction(self):
         client = MockAPI(); result = t.transact(payload(), client, CONFIG, clock=lambda: 1000)
         encoded = json.dumps(result)

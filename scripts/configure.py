@@ -7,7 +7,7 @@ import sys
 
 
 def validate(config):
-    if not isinstance(config, dict) or set(config) != {'hostname', 'address', 'port', 'username'}:
+    if not isinstance(config, dict) or set(config) - {'readerUsername'} != {'hostname', 'address', 'port', 'username'}:
         raise ValueError
     host = config['hostname']
     if not isinstance(host, str) or len(host) > 253 or not all(
@@ -20,6 +20,9 @@ def validate(config):
         raise ValueError
     ipaddress.ip_address(config['address'])
     if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', config['username']):
+        raise ValueError
+    reader = config.get('readerUsername', 'metadata-reader')
+    if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', reader) or reader.lower() == config['username'].lower():
         raise ValueError
     return config
 

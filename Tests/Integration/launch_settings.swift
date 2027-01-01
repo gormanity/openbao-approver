@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Combine
 
 private final class RecordingWindow: NSWindow {
     var presentationCount = 0
@@ -54,8 +55,59 @@ private final class RecordingPopover: NSPopover {
         guard let outcome else { fatalError("Launch check did not run") }
         try outcome.get()
     }
+    @MainActor static func checkReviewPopover() {
+        let delegate = AppDelegate()
+        let store = Store(demo: true, seedFixtures: true, requestNotification: {})
+        store.timer?.invalidate()
+        delegate.store = store
+        let request = store.requests.first { $0.status == .awaitingReview }!
+        store.selected = request.id
+        let controller = BubbleContentController(store: store)
+        delegate.bubbleController = controller
+        let popup = NSPopover()
+        popup.animates = false
+        popup.behavior = .transient
+        popup.contentViewController = controller
+        popup.delegate = delegate
+        popup.contentSize = controller.prepareForPresentation()
+        let anchor = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 30, height: 30),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        anchor.alphaValue = 0
+        anchor.orderFront(nil)
+        defer { anchor.orderOut(nil) }
+        popup.show(relativeTo: anchor.contentView!.bounds, of: anchor.contentView!, preferredEdge: .minY)
+        precondition(popup.isShown)
+        var attempted = false
+        let subscription = store.$busy.filter { $0 }.sink { _ in
+            attempted = true
+            popup.performClose(nil)
+            precondition(popup.isShown, "Focus loss during verification dismissed the popup")
+        }
+        var finished = false
+        Task { @MainActor in
+            await store.reviewFromPopup(request.id)
+            finished = true
+        }
+        let end = Date(timeIntervalSinceNow: 2)
+        while !finished && Date() < end { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02)) }
+        subscription.cancel()
+        precondition(attempted && finished && popup.isShown && store.selected == request.id)
+        precondition(store.requests.first { $0.id == request.id }?.status == .pending)
+        let prompt = Store.Confirmation(requestID: request.id, metadata: store.mockMetadata(request.id),
+                                        cutoff: Date(timeIntervalSinceNow: 30))
+        var cancelled = false
+        Task { @MainActor in cancelled = await !store.waitForConfirmation(prompt) }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        precondition(store.confirmation?.id == prompt.id && popup.isShown)
+        popup.performClose(nil)
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        precondition(cancelled && store.confirmation == nil, "Closing the popup must cancel confirmation")
+        precondition(!popup.isShown, "Normal dismissal must resume after verification")
+        trace("Native popup resisted dismissal during review and remained open for approval")
+    }
     @MainActor static func routingOnly() throws {
         let application = NSApplication.shared
+        checkReviewPopover()
         let delegate = AppDelegate()
         delegate.showSettings()
         precondition(delegate.hasQueuedFixtureSettings, "Early Settings action must wait for initialization")

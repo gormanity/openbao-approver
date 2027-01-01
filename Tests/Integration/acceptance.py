@@ -13,6 +13,9 @@ from disposable_bao import disposable, ROOT, PATH, Rejected
 HERE = Path(__file__).resolve().parent
 REVIEW = ['login', 'review', 'revoke']
 TRACES = {'deny': [], 'expiry': [], 'cancel-review': [], 'locked': [], 'wrong-group': [],
+          'auto-approve': ['inspect', 'review', 'revoke', 'login', 'review', 'authorize', 'revoke'],
+          'auto-cancel': ['inspect', 'review', 'revoke'],
+          'single-cancel': REVIEW, 'single-approve': REVIEW + ['login', 'review', 'authorize', 'revoke'],
           'cancel-approve': REVIEW, 'approve': REVIEW + ['login', 'review', 'authorize', 'revoke']}
 
 
@@ -44,6 +47,7 @@ def build(folder):
         'Receipts.swift': {'FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/OpenBao Approver/cancelled", isDirectory: true)':
                            'Fixture.root.appendingPathComponent("cancelled", isDirectory: true)'},
         'Keychain.swift': {'guard let group else { throw PrivateError.signing }': 'let group = "test-only"',
+                           'SecItemCopyMatching(query as CFDictionary, &data)': 'Fixture.lookupReader(query as CFDictionary, &data)',
                            'SecItemCopyMatching(query as CFDictionary, &result)': 'Fixture.lookup(query as CFDictionary, &result)',
                            'SecItemCopyMatching(query as CFDictionary, nil)': 'errSecInteractionNotAllowed'},
     }
@@ -63,6 +67,7 @@ def build(folder):
 
 
 def exercise(server, bundle, scenario, namespace=""):
+    success = scenario in ("approve", "single-approve", "auto-approve")
     prefix = namespace + "/" if namespace else ""
     relative = PATH.replace("kv/", "secrets/", 1) if namespace else PATH
     app, exe, trace = bundle
@@ -76,7 +81,7 @@ def exercise(server, bundle, scenario, namespace=""):
 
     def wake(args, **kwargs):
         require(args == ['/usr/bin/open', '-a', str(app), '--args', '--live'], 'Unexpected wake target')
-        result = subprocess.run([exe, scenario, namespace], cwd=server.folder, input=server.password.encode(),
+        result = subprocess.run([exe, scenario, namespace], cwd=server.folder, input=json.dumps([server.password, server.reader]).encode(),
                                 stdout=subprocess.PIPE, timeout=20, check=True)
         require(result.stdout.strip() == b'complete', 'Missing Store completion')
 
@@ -109,7 +114,7 @@ def exercise(server, bundle, scenario, namespace=""):
 
     def run(args, *, env):
         state['started'] = True
-        require(scenario == 'approve' and state['released'] and args == command, 'Unexpected child')
+        require(success and state['released'] and args == command, 'Unexpected child')
         return subprocess.run(args, env={'PATH': '/usr/bin:/bin', 'OPENBAO_NATIVE_TEST': env['OPENBAO_NATIVE_TEST']},
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
 
@@ -126,14 +131,13 @@ def exercise(server, bundle, scenario, namespace=""):
             try:
                 reply = api(prefix + 'sys/wrapping/unwrap', {}, wrap['token'])
             except Rejected:
-                require(scenario != 'approve' and state['blocked'], 'Unexpected unwrap failure')
+                require(not success and state['blocked'], 'Unexpected unwrap failure')
             else:
                 require(not bridge.cancelled(wrap['accessor']), 'Cancelled before launch')
                 run(command, env={'OPENBAO_NATIVE_TEST': reply['data']['data']['value']})
     finally:
         api(prefix + 'auth/token/revoke-self', {}, token)
     require(state['received'] and trace.read_text().splitlines() == TRACES[scenario], 'Unexpected API sequence')
-    success = scenario == 'approve'
     require(state['started'] == state['released'] == success, 'Unexpected release or child state')
     if success:
         try:

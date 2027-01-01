@@ -7,16 +7,42 @@ import ServiceManagement
 import UserNotifications
 import ApproverCore
 
-// Refer to the property wrapper explicitly. Some Command Line Tools SDKs
-// expose the State macro declaration without shipping its compiler plugin.
-private typealias ViewState<Value> = SwiftUI.State<Value>
-
 @main struct OpenBaoApproverApp {
     static func useDemo(arguments: [String], loginEnabled: Bool) -> Bool {
         if arguments.contains("--demo") || arguments.contains("--demo-fixtures") { return true }
         return !arguments.contains("--live") && !loginEnabled
     }
     @MainActor static func main() {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--import-metadata-reader"]) {
+            var info = stat()
+            guard fstat(STDIN_FILENO, &info) == 0, info.st_mode & S_IFMT == S_IFIFO,
+                  let fields = try? JSONDecoder().decode([String:String].self, from: FileHandle.standardInput.readData(ofLength: 513)),
+                  fields.count == 3, fields["username"] == "metadata-reader",
+                  let scope = fields["namespace"], scope == "root" || ProjectScope.valid(scope),
+                  let password = fields["password"] else { exit(1) }
+            let namespace = scope == "root" ? nil : scope
+            do {
+                if try PrivateCredential.reader(namespace: namespace) == nil {
+                    try PrivateCredential.addReader(password, namespace: namespace)
+                }
+                exit(try PrivateCredential.reader(namespace: namespace) == password ? 0 : 1)
+            } catch { exit(1) }
+        }
+        if CommandLine.arguments.dropFirst().elementsEqual(["--import-project-reviewer"]) {
+            // Separate from the request inbox. Add only, no reads, replacement or network calls.
+            var info = stat()
+            guard fstat(STDIN_FILENO, &info) == 0, info.st_mode & S_IFMT == S_IFIFO,
+                  let item = ReviewerImport(FileHandle.standardInput.readData(ofLength: 513)) else { exit(1) }
+            switch PrivateCredential.enrollment(namespace: item.namespace) {
+            case .enrolled: exit(2)
+            case .unavailable: exit(1)
+            case .missing:
+                do {
+                    try PrivateCredential.enroll(item.password, namespace: item.namespace)
+                    exit(PrivateCredential.enrollment(namespace: item.namespace) == .enrolled ? 0 : 1)
+                } catch { exit(1) }
+            }
+        }
         if CommandLine.arguments.dropFirst().elementsEqual(["--enrollment-status"]) {
             let state = PrivateCredential.enrollment()
             print(state.rawValue)
@@ -54,7 +80,7 @@ private final class SettingsWindow: NSWindow {
     override func cancelOperation(_ sender: Any?) { performClose(sender) }
 }
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSViewToolTipOwner {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, NSViewToolTipOwner {
     var settingsWindow: NSWindow?
     var status: NSStatusItem!
     var window: NSWindow!
@@ -73,7 +99,7 @@ private final class SettingsWindow: NSWindow {
         let login = event?.eventID == kAEOpenApplication &&
             event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
         installMainMenu()
-        let demo = Bundle.main.url(forResource: "endpoint", withExtension: "json") == nil || OpenBaoApproverApp.useDemo(arguments: CommandLine.arguments,
+        let demo = OpenBaoApproverApp.useDemo(arguments: CommandLine.arguments,
             loginEnabled: PrivateCredential.group != nil && SMAppService.mainApp.status == .enabled)
         let seedFixtures = CommandLine.arguments.contains("--demo-fixtures")
         store = Store(demo: demo, seedFixtures: seedFixtures)
@@ -105,9 +131,7 @@ private final class SettingsWindow: NSWindow {
             button.postsFrameChangedNotifications = true
             refreshStatusToolTip()
         }
-        pendingCountSubscription = store.$requests
-            .map { $0.filter { !$0.terminal }.count }
-            .removeDuplicates()
+        pendingCountSubscription = store.pendingCounts
             .sink { [weak self] count in self?.updatePendingIndicator(count) }
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 540), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         window.title = demo ? "OpenBao Approver — Synthetic Demo" : "OpenBao Approver"
@@ -121,12 +145,14 @@ private final class SettingsWindow: NSWindow {
         window.center()
         popover = NSPopover()
         popover.behavior = .transient
+        popover.delegate = self
+        store.deferAuthentication = !demo && UserDefaults.standard.bool(forKey: Store.deferAuthenticationKey)
         popover.animates = false
         popover.contentSize = NSSize(width: 360, height: 140)
         bubbleController = BubbleContentController(store: store)
         bubbleController.onSizeChange = { [weak self] size in self?.popover.contentSize = size }
         popover.contentViewController = bubbleController
-        store.presentRequest = { [weak self] in self?.showBubble() }
+        store.presentRequest = { [weak self] in self?.showBubble(automatic: true) }
         store.openDetails = { [weak self] in self?.showDetails() }
         store.openSettings = { [weak self] in self?.showSettings() }
         launchComplete = true
@@ -136,6 +162,15 @@ private final class SettingsWindow: NSWindow {
         if demo && seedFixtures { showBubble() }
         if !queuedURLs.isEmpty { store.receive(queuedURLs); queuedURLs.removeAll() }
         if settingsRequestedBeforeLaunch { showSettings() }
+    }
+    func popoverShouldClose(_ popover: NSPopover) -> Bool {
+        store.confirmation != nil || store.reviewingID == nil || store.reviewingID != bubbleController.displayedRequestID
+    }
+    func popoverWillClose(_ notification: Notification) {
+        store.cancelConfirmation()
+    }
+    func popoverDidClose(_ notification: Notification) {
+        store.popupClosed()
     }
     @objc func statusItemClicked(_ sender: NSStatusBarButton) {
         guard launchComplete else { return }
@@ -199,6 +234,7 @@ private final class SettingsWindow: NSWindow {
         popover.performClose(nil)
         activateApplication()
         if settingsWindow == nil { settingsWindow = makeSettingsWindow() }
+        else { store.settingsSelection += 1 }
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
     func makeSettingsWindow() -> NSWindow {
@@ -243,14 +279,16 @@ private final class SettingsWindow: NSWindow {
         guard view.bounds.contains(point) else { return "" }
         return view.accessibilityLabel() ?? ""
     }
-    func showBubble() {
+    func showBubble(automatic: Bool = false) {
         guard launchComplete, !preparingBubble, let button = status.button else { return }
         preparingBubble = true
         defer { preparingBubble = false }
-        // A bridge wake-up can arrive before the next timer poll. Read and
-        // acknowledge pending packets before presenting any empty-state UI.
-        store.tick()
-        store.selectWaitingRequest()
+        if !automatic {
+            store.tick()
+            store.selectWaitingRequest()
+            if store.selected == nil && !store.inspecting.isEmpty { return }
+        }
+        store.popupOpened()
         if !popover.isShown || bubbleController.displayedRequestID != store.selected {
             popover.contentSize = bubbleController.prepareForPresentation()
         }
@@ -274,7 +312,7 @@ private final class SettingsWindow: NSWindow {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard launchComplete else { return false }
         store.tick()
-        if store.pendingCount > 0 { showBubble() }
+        // Delivery and inspection completion drive presentation, even on a bridge wake-up.
         return false
     }
 }
@@ -401,8 +439,10 @@ struct MainView: View {
                 field("Requesting identity · server verified", metadata.entityName)
                 field("Entity ID", metadata.entityID)
                 field("Operation", metadata.operation)
+            } else if store.inspecting.contains(request.id) {
+                Text("Checking the requester, path and operation with OpenBao.").foregroundStyle(.secondary)
             } else if !request.terminal {
-                Text("Unlock Keychain to retrieve the identity, path, and operation directly from OpenBao.").foregroundStyle(.secondary)
+                Text(store.canReviewLocally(request) ? "Authenticate to verify the request, then approve in the menu bar popup." : "Unlock Keychain to retrieve the identity, path, and operation directly from OpenBao.").foregroundStyle(.secondary)
             }
             if let context = request.context { RequestContextView(context: context, compact: false) }
             field("Nonsecret accessor", request.accessor)
@@ -416,8 +456,10 @@ struct MainView: View {
                     }
                     Spacer(minLength: 4)
                     Button("Deny locally") { store.deny(request.id) }
-                    if request.status == .pending {
-                        Button("Approve…") { Task { await store.act(request.id, approve: true) } }
+                    if store.inspecting.contains(request.id) {
+                        ProgressView("Verifying with OpenBao…").controlSize(.small)
+                    } else if request.status == .pending || store.canReviewLocally(request) {
+                        Button(store.canReviewLocally(request) ? "Authenticate…" : "Approve…") { Task { await store.act(request.id, approve: true) } }
                             .buttonStyle(.borderedProminent)
                     } else {
                         Button(request.verificationButtonTitle) { Task { await store.act(request.id, approve: false) } }
@@ -440,20 +482,27 @@ struct EnrollmentView: View {
         !muted && [.authorized, .provisional].contains(status)
     }
 
-    @ViewState private var loginStatus: SMAppService.Status = .notRegistered
-    @ViewState private var notificationStatus: UNAuthorizationStatus = .notDetermined
+    @State private var loginStatus: SMAppService.Status = .notRegistered
+    @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @AppStorage(Store.muteKey) private var muted = false
-    @ViewState private var requestingPermission = false
-    @ViewState private var preferenceError = ""
-    @ViewState private var password = ""
-    @ViewState private var confirmation = ""
-    @ViewState private var result = ""
-    @ViewState private var project = ""
+    @State private var requestingPermission = false
+    @State private var preferenceError = ""
+    @State private var password = ""
+    @State private var confirmation = ""
+    @State private var result = ""
+    @State private var project = ""
+    private func selectRequestScope() {
+        guard !store.demo else { return }
+        let selected = store.requests.first { $0.id == store.selected }
+        project = ProjectScope.namespace(for: selected?.context?.credentialPath) ?? ""
+        password = ""; confirmation = ""; result = ""; confirmingRemoval = false
+        enrollment = PrivateCredential.enrollment(namespace: selectedNamespace)
+    }
     private var selectedNamespace: String? { project.isEmpty ? nil : project }
-    @ViewState private var enrollment: PrivateCredential.Enrollment = .unavailable
-    @ViewState private var confirmingRemoval = false
-    @ViewState private var confirmingClear = false
-    @ViewState private var proposedRetention: Int?
+    @State private var enrollment: PrivateCredential.Enrollment = .unavailable
+    @State private var confirmingRemoval = false
+    @State private var confirmingClear = false
+    @State private var proposedRetention: Int?
     private func applyRetention(_ days: Int) {
         UserDefaults.standard.set(days, forKey: "historyRetentionDays")
         store.setRetention(days)
@@ -478,6 +527,17 @@ struct EnrollmentView: View {
                 if !preferenceError.isEmpty { Text(preferenceError).font(.callout) }
             } header: { Text("General") } footer: {
                 Text("Notifications hide request details. The menu bar count and popup remain available when alerts are off.")
+            }
+            Section {
+                Toggle("Require authentication to review requests", isOn: Binding(
+                    get: { !store.deferAuthentication },
+                    set: { required in
+                        store.deferAuthentication = !required
+                        UserDefaults.standard.set(!required, forKey: Store.deferAuthenticationKey)
+                    }))
+                    .disabled(store.demo || store.busy)
+            } header: { Text("Authentication") } footer: {
+                Text("When off, an enrolled metadata reader verifies requests automatically. You authenticate only to approve. Without a reader, authenticate first and confirm the verified details.")
             }
             Section("Request history") {
                 Picker("Keep history", selection: Binding(get: { store.retentionDays }, set: { days in
@@ -533,7 +593,7 @@ struct EnrollmentView: View {
                                     Text("You’ll need the approver password to enroll again.")
                                 }
                         case .missing:
-                            Text("No enrollment found on this Mac. Enter the password for your separate approver identity to store it in Keychain.").font(.callout)
+                            Text("No enrollment for this namespace. Import a reviewer on this Mac or enter the reviewer password below.").font(.callout)
                             SecureField("OpenBao approver password", text: $password)
                             SecureField("Repeat password", text: $confirmation)
                             Button("Store in Keychain") {
@@ -552,9 +612,10 @@ struct EnrollmentView: View {
             }
         }
         .formStyle(.grouped)
+        .onChange(of: store.settingsSelection) { _ in selectRequestScope() }
         .onAppear {
             guard !store.demo else { return }
-            enrollment = PrivateCredential.enrollment(namespace: selectedNamespace)
+            selectRequestScope()
             refreshPreferences()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

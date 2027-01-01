@@ -35,4 +35,12 @@ bridge.handoff(accessor, app_path, context=context, mode="live")
 
 Use an absolute path to the installed app. Stop on any delivery error. A receipt confirms delivery only. Check `bridge.cancelled(accessor)` and the deadline while waiting and again before starting a child. Require successful server unwrap before releasing a field. Never log response bodies or pass the wrapping token to the app. Revoke temporary requester tokens on exit.
 
-Test denial and expiry before trying a synthetic approval. Confirm the requester starts no child in either negative case. The human approver should independently inspect the verified request and operate both authentication prompts.
+Test denial and expiry before trying a synthetic approval. Confirm the requester starts no child in either negative case. The human approver should independently inspect the verified request and complete the authentication and confirmation steps for the selected review mode.
+
+## Optional automatic review
+
+Keep the default two authentication prompts unless the operator has set up a separate reader. For each namespace, give a dedicated userpass identity only the [metadata policy](../integration/metadata-policy.hcl), a short token lifetime and no default policy or approver group membership. Verify it cannot authorize, read secrets or unwrap responses. The reader login defaults to `metadata-reader`. Set the optional `readerUsername` in the build endpoint to override it. Keep both identities stable across updates.
+
+A trusted enrollment tool can pipe one JSON object (at most 512 bytes) directly to the signed executable. Verify its signature and identity first. Do not put passwords in arguments, history, files or logs. The fields are `namespace`, `username` and `password`. The username here is an import role. Use `metadata-reader` with `--import-metadata-reader` or `approver` with `--import-project-reviewer`. Use a 48-character base64url password generated from 36 random bytes. The root scope uses `root` and supports only reader import. Enroll root approvers in Settings. Imports never replace existing entries.
+
+After enrollment, disable **Require authentication to review requests**. Test a synthetic request, confirm the verified server details appear before approval, then cancel and verify no release. Re-enable the setting for manual review. This does not remove enrolled entries or revoke server accounts.

@@ -103,6 +103,10 @@ class Server:
         put('sys/auth/approle', {'type': 'approle'})
         put('sys/auth/userpass', {'type': 'userpass'})
         put('sys/policies/acl/reviewer', {'policy': (ROOT / 'integration/approver-policy.hcl').read_text()})
+        put('sys/policies/acl/metadata-reader', {'policy': (ROOT / 'integration/metadata-policy.hcl').read_text()})
+        self.reader = secrets.token_urlsafe(36)
+        put('auth/userpass/users/metadata-reader', {'password': self.reader, 'token_policies': ['metadata-reader'],
+                                                  'token_no_default_policy': True, 'token_ttl': 60})
         self.password = secrets.token_urlsafe(32)
         put('auth/userpass/users/fixture', {'password': self.password, 'token_policies': ['reviewer'],
                                             'token_no_default_policy': True, 'token_ttl': 120})

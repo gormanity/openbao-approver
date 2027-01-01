@@ -24,7 +24,7 @@ class LocalConnection(http.client.HTTPConnection):
             url_for_trace = url.replace('/v1/openbao-approver/', '/v1/', 1)
         else:
             url_for_trace = url
-        operation = {'/v1/auth/userpass/login/fixture': 'login', '/v1/sys/control-group/request': 'review',
+        operation = {'/v1/auth/userpass/login/metadata-reader': 'inspect', '/v1/auth/userpass/login/fixture': 'login', '/v1/sys/control-group/request': 'review',
                      '/v1/sys/control-group/authorize': 'authorize', '/v1/auth/token/revoke-self': 'revoke'}[url_for_trace]
         with (root / 'trace').open('a') as stream:
             print(operation, file=stream)

@@ -62,6 +62,35 @@ enum PrivateCredential {
         SecItemCopyMatching(query as CFDictionary, nil)
     }
 
+    // Separate from the user-presence item, including in the root namespace.
+    private static func readerQuery(_ namespace: String?) throws -> [String: Any] {
+        var query = try base(namespace: namespace)
+        query[kSecAttrAccount as String] = "metadata-reader/" + (namespace ?? "root")
+        return query
+    }
+    static func addReader(_ password: String, namespace: String?) throws {
+        guard password.range(of: #"\A[A-Za-z0-9_-]{48}\z"#, options: .regularExpression) != nil else { throw PrivateError.keychain }
+        var query = try readerQuery(namespace)
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        query[kSecValueData as String] = Data(password.utf8)
+        guard SecItemAdd(query as CFDictionary, nil) == errSecSuccess else { throw PrivateError.keychain }
+    }
+    static func reader(namespace: String?) throws -> String? {
+        var query = try readerQuery(namespace)
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        defer { context.invalidate() }
+        query[kSecUseAuthenticationContext as String] = context
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var data: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &data)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let bytes = data as? Data,
+              let password = String(data: bytes, encoding: .utf8), password.utf8.count == 48 else { throw PrivateError.keychain }
+        return password
+    }
+
     static func enroll(_ password: String, namespace: String? = nil) throws {
         guard !password.isEmpty, password.utf8.count <= 4096 else { throw PrivateError.keychain }
         var error: Unmanaged<CFError>?
